@@ -1,72 +1,88 @@
 # PortScanner
 
-![Go Version](https://img.shields.io/badge/Go-1.16+-00ADD8?style=flat&logo=go)
+![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)
 
-Un semplice port scanner scritto in Go che utilizza goroutine per scansionare velocemente le porte TCP di un host target.
+Scanner TCP concorrente scritto in Go con la sola libreria standard, pensato per uso da terminale e pipeline DevSecOps.
 
-## Caratteristiche
+## Funzionalità
 
-- 🚀 Scansione concorrente con worker configurabili (default 100)
-- ⚡ Timeout configurato a 500ms per connessione
-- 🎯 Range di porte personalizzabile
+- Scansione TCP concorrente con worker configurabili (IPv4 e IPv6, risoluzione DNS singola a monte).
+- Selezione porte flessibile (`-ports 22,80,443,8000-8100`) o tramite intervallo (`-start`/`-end`).
+- Classificazione degli stati: `open`, `closed` (RST), `filtered` (timeout) ed `error` (incluso il rilevamento esplicito di esaurimento file descriptor `EMFILE`/`ENOBUFS`).
+- Retry applicato solo ai timeout, mai su connessioni rifiutate (`ECONNREFUSED`).
+- Rate limiting opzionale (`-rate` tentativi/secondo) e banner grabbing read-only (`-banner`) con sanitizzazione delle sequenze ANSI e dei caratteri di controllo.
+- Output strutturato `text` o `json` su `stdout`, separato da progress bar, log `-verbose` e warning su `stderr`.
+- Gestione pulita di `SIGINT`/`SIGTERM` con stampa dei risultati parziali (exit code `130`).
 
-## Installazione
+## Build e Test
 
 ```bash
-go build -o portscanner.out main.go
+go build -o portscanner .
+go test -race -v ./...
+go vet ./...
 ```
 
 ## Utilizzo
 
 ```bash
-./portscanner.out [flags]
+./portscanner [flags]
 ```
 
-### Flag Disponibili
+### Flag disponibili
 
 | Flag | Tipo | Default | Descrizione |
 |------|------|---------|-------------|
-| `-host` | string | `127.0.0.1` | Host o indirizzo IP da scansionare |
-| `-start` | int | `1` | Porta iniziale del range da scansionare |
-| `-end` | int | `1024` | Porta finale del range da scansionare |
-| `-workers` | int | `100` | Numero di worker concorrenti (goroutine) |
-| `-timeout` | int | `500` | Timeout per connessione in millisecondi |
-| `-retries` | int | `0` | Numero di tentativi su timeout |
-| `-verbose` | bool | `false` | Mostra output dettagliato |
-| `-progress` | bool | `true` | Mostra progress bar |
+| `-host` | string | `127.0.0.1` | Hostname o indirizzo IPv4/IPv6 target |
+| `-ports` | string | `""` | Lista o intervalli di porte (es. `22,80,443,8000-8100`); non combinabile con `-start`/`-end` |
+| `-start` | int | `1` | Porta iniziale (usata se `-ports` è vuoto) |
+| `-end` | int | `1024` | Porta finale (usata se `-ports` è vuoto) |
+| `-workers` | int | `100` | Numero di worker concorrenti (`1-10000`) |
+| `-timeout` | int | `500` | Timeout per singola connessione in millisecondi (`> 0`) |
+| `-retries` | int | `0` | Retry su timeout (`>= 0`) |
+| `-rate` | float | `0` | Limite massimo di tentativi/secondo (`0` = illimitato, minimo `0.01`) |
+| `-banner` | bool | `false` | Cattura il banner iniziale read-only sulle porte aperte (max 256 byte) |
+| `-format` | string | `text` | Formato output su `stdout`: `text` oppure `json` |
+| `-show-filtered` | bool | `false` | Include le porte `filtered` (timeout) nel dettaglio dell'output |
+| `-verbose` | bool | `false` | Log dettagliati per evento su `stderr` |
+| `-progress` | bool | `true` | Progress bar su `stderr` (disattivata con `-verbose` o `-format json`) |
+
+### Codici di uscita
+
+- `0`: scansione completata (oppure `-h`/`--help`).
+- `1`: errore runtime (es. risoluzione DNS fallita o errore di scrittura).
+- `2`: flag o argomenti non validi.
+- `130`: scansione interrotta da `SIGINT`/`SIGTERM` (risultati parziali emessi su `stdout`).
 
 ### Esempi
 
-**Scansione base di localhost:**
+Scansione rapida di porte specifiche su localhost con banner grabbing:
 ```bash
-./portscanner
+./portscanner -host 127.0.0.1 -ports 22,80,443,8000-8100 -banner
 ```
 
-**Scansione di un host remoto:**
+Scansione di un target IPv6:
 ```bash
-./portscanner -host scanme.nmap.org
+./portscanner -host ::1 -ports 80,443,5432
 ```
 
-**Scansione completa di tutte le porte:**
+Output JSON pronto per `jq` o CI/CD (con rate limit e porte filtrate visibili):
 ```bash
-./portscanner -start 1 -end 65535 -workers 500
+./portscanner -host scanme.nmap.org -ports 22,80,443,9929 -rate 20 -show-filtered -format json | jq '.summary'
 ```
 
-**Scansione con retry e timeout maggiore:**
+Scansione di un intervallo ampio con retry sui timeout:
 ```bash
-./portscanner -host example.com -timeout 1000 -retries 2
+./portscanner -host 192.168.1.1 -start 1 -end 1024 -workers 200 -timeout 300 -retries 1
 ```
 
-**Modalità verbose senza progress bar:**
-```bash
-./portscanner -verbose -start 20 -end 100
-```
+## Struttura del progetto
 
-**Scansione veloce con più worker:**
-```bash
-./portscanner -host 192.168.1.1 -workers 300 -timeout 200
-```
+- [main.go](main.go): parsing dei flag, gestione segnali e wiring CLI.
+- [output.go](output.go): formatter `text` e `json` su `stdout`.
+- [internal/scanner/ports.go](internal/scanner/ports.go): parser e validazione specifiche porte.
+- [internal/scanner/scanner.go](internal/scanner/scanner.go): motore di scansione, risoluzione DNS, rate limiter e sanitizzazione banner.
 
-## Note
-- Il timeout e i retry influenzano significativamente il tempo di scansione
-- Usare più worker velocizza la scansione ma può sovraccaricare la rete
+## Note operative
+
+- **Limiti del sistema operativo**: con valori alti di `-workers`, macOS e Linux possono esaurire i file descriptor (`ulimit -n`). Lo scanner segnala l'evento su `stderr` e imposta `resource_limit_hit: true` nel riepilogo JSON invece di ignorare silenziosamente gli errori.
+- **Uso responsabile**: esegui scansioni solo su host e reti di tua proprietà o per cui disponi di autorizzazione esplicita.
